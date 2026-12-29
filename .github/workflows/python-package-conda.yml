@@ -1,0 +1,139 @@
+name: Daily KRX Screener Pipeline
+
+on:
+  schedule:
+    # 07:40 UTC = 16:40 KST (KRX 장 마감 정산 이후)
+    - cron: "40 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "시간/요일 가드 우회 실행"
+        type: boolean
+        default: false
+      lookback_start:
+        description: "일봉 수집 시작일 (YYYY-MM-DD)"
+        type: string
+        default: "2024-01-01"
+
+concurrency:
+  group: daily-kr-screener
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update-and-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check KST market-close guard
+        id: guard
+        env:
+          FORCE_RUN: ${{ inputs.force_run }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          if os.environ.get("FORCE_RUN", "").lower() == "true":
+              print("run=true (force_run)")
+              raise SystemExit(0)
+
+          now_kst = datetime.now(ZoneInfo("Asia/Seoul"))
+          # 월(0)~금(4), 16:00 KST 이후만 허용
+          ok = (now_kst.weekday() < 5) and (now_kst.hour >= 16)
+          print(f"KST={now_kst.isoformat()} -> run={str(ok).lower()}")
+          if not ok:
+              raise SystemExit(0)
+          PY
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow FinanceDataReader
+
+      - name: Refresh KRX index, OHLCV, metadata, and candidates
+        env:
+          PYTHONPATH: src
+          LOOKBACK_START: ${{ inputs.lookback_start }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import pandas as pd
+
+          from fetch_data import save_snapshots
+          from enrich_metadata import load_krx_metadata, enrich_candidates_csv
+          from screener import screen_refined_universe
+
+          start = os.environ["LOOKBACK_START"]
+          raw_dir = Path("data/raw")
+          out_dir = Path("data/output")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          # 1) 지수·종목 일봉 갱신 (실패 시 기존 캐시 유지)
+          prev_stocks = raw_dir / "stocks_ohlcv.parquet"
+          prev_bytes = prev_stocks.read_bytes() if prev_stocks.exists() else None
+          try:
+              save_snapshots(raw_dir=str(raw_dir), start=start)
+          except Exception as exc:
+              print(f"[WARN] save_snapshots failed: {exc}")
+              if prev_bytes is not None:
+                  prev_stocks.write_bytes(prev_bytes)
+
+          # 2) KRX 메타데이터 캐시 강제 갱신
+          meta_cache = raw_dir / "krx_listing.parquet"
+          if meta_cache.exists():
+              meta_cache.unlink()
+          load_krx_metadata(cache_path=str(meta_cache))
+
+          # 3) 스크리닝 및 CSV 저장
+          index_df = pd.read_parquet(raw_dir / "index_ohlcv.parquet")
+          stock_df = pd.read_parquet(raw_dir / "stocks_ohlcv.parquet")
+
+          candidates = screen_refined_universe(
+              stock_df=stock_df,
+              index_df=index_df,
+              min_turnover_ma20=5_000_000_000,
+              min_daily_turnover=3_000_000_000,
+              require_index_ma60=True,
+          )
+          csv_path = out_dir / "candidates_latest.csv"
+          candidates.to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+          # 4) 종목명·업종 매핑 및 비보통주 필터링
+          enriched = enrich_candidates_csv(csv_path=str(csv_path), exclude_non_common=True)
+          print(f"Updated {csv_path}: {len(enriched)} rows")
+          PY
+
+      - name: Commit candidates_latest.csv if changed
+        env:
+          TZ: Asia/Seoul
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -f data/output/candidates_latest.csv
+          if git diff --cached --quiet; then
+            echo "No changes in candidates_latest.csv; skip commit."
+            exit 0
+          fi
+
+          RUN_DATE=$(date +"%Y-%m-%d %H:%M KST")
+          git commit -m "chore(screener): update candidates_latest.csv (${RUN_DATE})"
+          git pull --rebase --autostash origin HEAD
+          git push
