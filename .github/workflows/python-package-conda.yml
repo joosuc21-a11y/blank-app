@@ -64,7 +64,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy pyarrow FinanceDataReader
+          pip install pandas numpy pyarrow finance-datareader
 
       - name: Refresh KRX index, OHLCV, metadata, and candidates
         env:
